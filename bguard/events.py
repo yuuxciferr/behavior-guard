@@ -1,0 +1,162 @@
+"""Turn raw strace lines into a small set of meaningful events."""
+import re
+from typing import NamedTuple
+
+HOME = "/home/dev"
+
+
+class Event(NamedTuple):
+    kind: str    # secret, persist, network, exec, write, read, evade
+    detail: str  # normalized, so the same behavior looks the same in each run
+
+
+SECRETS = re.compile(
+    rf"^{HOME}/(\.ssh/|\.aws/|\.azure/|\.kube/|\.docker/config|\.gnupg/|\.npmrc|\.pypirc|\.netrc"
+    r"|\.git-credentials|\.bash_history|\.zsh_history|\.config/(gh|gcloud|google-chrome|chromium)/"
+    r"|\.mozilla/|\.claude|\.cursor/|\.bitcoin/|\.ethereum/)|^/proc/\d+/environ$|^/etc/shadow$"
+)
+PERSISTENCE = re.compile(
+    rf"^{HOME}/(\.bashrc|\.bash_profile|\.profile|\.zshrc|\.ssh/|\.config/(systemd|autostart)/)"
+    r"|^/etc/(cron|systemd|profile)|\.pth$"
+)
+BORING_WRITES = re.compile(r"^/(work|dev|proc|tmp/npm-cache|trace)(/|$)")
+
+CALL = re.compile(r"^(\w+)\((.*)\)\s+= (-?\d+|\?)(.*)$")
+STRING = re.compile(r'"((?:\\x[0-9a-f]{2})*)"')
+DIR_FD = re.compile(r"^(?:AT_FDCWD|\d+)<([^>]*)>")
+WRITE_FLAGS = re.compile(r"O_WRONLY|O_RDWR|O_CREAT")
+
+
+def unhex(text):
+    return bytes.fromhex(text.replace("\\x", ""))
+
+
+def strings(text):
+    return [unhex(match) for match in STRING.findall(text)]
+
+
+def normalize(text):
+    text = re.sub(r"/tmp/(?!npm-cache|npmrc)[^/\s'\"]+", "/tmp/*", text)
+    return re.sub(r"/proc/\d+", "/proc/PID", text)
+
+
+def absolute(args, path):
+    path = path.decode(errors="replace")
+    if not path.startswith("/"):
+        match = DIR_FD.match(args)
+        base = match.group(1) if match else "?"
+        if "\\x" in base:
+            base = unhex(base).decode(errors="replace")
+        path = f"{base}/{path}"
+    parts = []
+    for part in path.split("/"):
+        if part == "..":
+            parts = parts[:-1]
+        elif part not in ("", "."):
+            parts.append(part)
+    return "/" + "/".join(parts)
+
+
+def dns_name(packet):
+    """Read the hostname out of a raw DNS question."""
+    labels, position = [], 12  # the header is 12 bytes
+    while position < len(packet) and packet[position]:
+        length = packet[position]
+        label = packet[position + 1:position + 1 + length]
+        if length > 63 or len(label) < length:
+            return None
+        labels.append(label.decode("ascii", errors="replace"))
+        position += 1 + length
+    return ".".join(labels) or None
+
+
+def file_event(path, writing, succeeded):
+    if writing and succeeded and PERSISTENCE.search(path):
+        return Event("persist", normalize(path))
+    # A failed read still counts here: looking for a key is a behavior too.
+    if SECRETS.search(path):
+        return Event("secret", normalize(path))
+    if not succeeded:
+        return None
+    if writing:
+        return None if BORING_WRITES.search(path) else Event("write", normalize(path))
+    if path.startswith(HOME + "/"):
+        return Event("read", normalize(path))
+    return None
+
+
+def parse_line(line):
+    """Return the events for one strace line (usually none)."""
+    match = CALL.match(line)
+    if not match:
+        return []
+    call, args, result, _ = match.groups()
+    succeeded = not result.startswith("-")
+    values = strings(args)
+
+    if call == "io_uring_setup" and succeeded:
+        # io_uring does file and network work without the calls we watch.
+        return [Event("evade", "io_uring_setup")]
+
+    if call in ("execve", "execveat"):
+        if not succeeded or not values:
+            return []
+        argv = STRING.findall(args.split("[", 1)[-1].split("]", 1)[0])
+        command = " ".join(unhex(arg).decode(errors="replace") for arg in argv)
+        return [Event("exec", normalize(command))]
+
+    if call in ("open", "openat", "openat2", "creat"):
+        if not values:
+            return []
+        writing = call == "creat" or bool(WRITE_FLAGS.search(args))
+        event = file_event(absolute(args, values[0]), writing, succeeded)
+        return [event] if event else []
+
+    if call.startswith(("rename", "link", "symlink")):
+        if len(values) < 2:
+            return []
+        event = file_event(absolute(args, values[-1]), True, succeeded)
+        return [event] if event else []
+
+    if call == "connect":
+        port = re.search(r"sin6?_port=htons\((\d+)\)", args)
+        if port and port.group(1) not in ("0", "53"):
+            address = re.search(r'inet_(?:addr|pton)\((?:AF_INET6, )?"([^"]+)"', args)
+            host = address.group(1) if address else "?"
+            if "\\x" in host:
+                host = unhex(host).decode()
+            return [Event("network", f"connect {host}:{port.group(1)}")]
+        if "AF_UNIX" in args and values:
+            path = values[0].decode(errors="replace")
+            if "nscd" not in path:
+                return [Event("network", f"connect unix:{path}")]
+        return []
+
+    if call.startswith("send") and (":53]" in args or "htons(53)" in args):
+        names = {dns_name(value) for value in values if len(value) > 12}
+        return [Event("network", f"lookup {name}") for name in sorted(filter(None, names))]
+    return []
+
+
+def launch_arguments(text):
+    """The arguments we started a phase with, taken from its first line."""
+    first = parse_line(text.split("\n", 1)[0])
+    return first[0].detail.partition(" ")[2] if first else None
+
+
+def collect(traces):
+    """{phase: [trace text per process]} -> {Event: sorted phases it was seen in}.
+
+    The first process of each run is the command we typed ourselves. Its own
+    start (and the `npm` -> `node npm` hop) is not package behavior.
+    """
+    seen = {}
+    for phase, texts in traces.items():
+        for number, text in enumerate(texts):
+            ours = launch_arguments(text) if number == 0 else None
+            for line in text.splitlines():
+                for event in parse_line(line):
+                    if event.kind == "exec" and ours and event.detail.endswith(" " + ours):
+                        continue
+                    seen.setdefault(event, set()).add(phase)
+    return {event: sorted(phases) for event, phases in seen.items()}
