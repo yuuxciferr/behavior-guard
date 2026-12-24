@@ -12,7 +12,7 @@ New behavior in examples/npm-demo-1.0.1:
 
 ## Try it
 
-You need Linux, Docker and Python 3.12 or newer. There is nothing to pip install.
+You need Linux, Docker and Python 3.10 or newer. There is nothing to pip install.
 
 ```
 python3 examples/build_wheels.py      # makes the two PyPI demo packages
