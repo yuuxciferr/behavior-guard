@@ -38,7 +38,8 @@ case $action-$ecosystem in
     trace import node -e 'import(process.argv[1])' "$name" ;;
   observe-pypi)
     python3 -m venv venv
-    trace install venv/bin/pip install --no-index --find-links wheels "$spec"
+    mkdir /tmp/pip-install  # keeps pip's temporary files apart from the package's
+    TMPDIR=/tmp/pip-install trace install venv/bin/pip install --no-index --find-links wheels "$spec"
     # Python runs .pth files whenever it starts, before any import.
     trace startup venv/bin/python -c pass
     # Found with the system Python, so the package's own code stays asleep.

@@ -1,12 +1,10 @@
 """Command line: bguard run ... shows one version, bguard diff ... compares two."""
 import argparse
+import json
 import sys
 
-from . import events, sandbox
+from . import profile, sandbox
 
-SEVERITY = {"secret": "HIGH", "persist": "HIGH", "network": "HIGH", "evade": "HIGH",
-            "exec": "MEDIUM", "write": "MEDIUM", "read": "LOW"}
-ORDER = ["HIGH", "MEDIUM", "LOW"]
 SENTENCE = {
     "secret": "touches a secret: {}",
     "persist": "writes a file that runs again later: {}",
@@ -18,25 +16,32 @@ SENTENCE = {
 }
 
 
-def watch(ecosystem, spec):
-    print(f"Watching {spec} ...", file=sys.stderr)
-    traces, exits = sandbox.observe(ecosystem, spec)
-    if "import" not in traces:
-        print(f"  warning: found nothing to import in {spec}", file=sys.stderr)
-    for phase, code in exits.items():
-        if code != 0:
-            print(f"  warning: the {phase} phase ended with code {code}", file=sys.stderr)
-    return events.collect(traces)
+def watch(ecosystem, spec, runs):
+    if spec.endswith(".json"):
+        saved = profile.load(spec)
+        if saved.ecosystem != ecosystem:
+            raise SystemExit(f"{spec} holds a {saved.ecosystem} package, not {ecosystem}")
+        return saved
+    print(f"Watching {spec}, {runs} run(s) ...", file=sys.stderr)
+    watched = profile.record(ecosystem, spec, runs)
+    for problem in watched.problems:
+        print(f"  warning: {problem}", file=sys.stderr)
+    return watched
 
 
-def show(found):
-    def rank(item):
-        return ORDER.index(SEVERITY[item[0].kind]), item[0]
+def show(found, runs):
+    for row in profile.event_rows(found):
+        detail = row["detail"] if len(row["detail"]) < 160 else row["detail"][:157] + "..."
+        text = SENTENCE[row["kind"]].format(ascii(detail)[1:-1])
+        rare = f" (in {row['runs']} of {runs} runs)" if row["runs"] < runs else ""
+        print(f"  {row['severity']:<6} [{', '.join(row['phases'])}] {text}{rare}")
 
-    for event, phases in sorted(found.items(), key=rank):
-        detail = event.detail if len(event.detail) < 160 else event.detail[:157] + "..."
-        text = SENTENCE[event.kind].format(ascii(detail)[1:-1])
-        print(f"  {SEVERITY[event.kind]:<6} [{', '.join(phases)}] {text}")
+
+def positive(text):
+    number = int(text)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return number
 
 
 def main():
@@ -46,31 +51,46 @@ def main():
     two = commands.add_parser("diff", help="show what the new version does that the old did not")
     for command in (one, two):
         command.add_argument("ecosystem", choices=["npm", "pypi"])
+        command.add_argument("--runs", type=positive, default=2,
+                             help="times to watch each version (default: 2)")
     one.add_argument("spec", help="name@1.0.0 (npm), name==1.0.0 (pypi), or a local package")
-    two.add_argument("old")
-    two.add_argument("new")
+    one.add_argument("--save", metavar="FILE.json", help="keep the profile, to use with diff later")
+    two.add_argument("old", help="a package, or a profile saved with run --save")
+    two.add_argument("new", help="a package, or a profile saved with run --save")
+    two.add_argument("--report", metavar="FILE.json", help="also write the result as JSON")
     args = parser.parse_args()
 
     try:
         sandbox.build_image()
         if args.command == "run":
-            found = watch(args.ecosystem, args.spec)
-            print(f"\n{args.spec} did {len(found)} notable things:")
-            show(found)
+            watched = watch(args.ecosystem, args.spec, args.runs)
+            print(f"\n{watched.spec} did {len(watched.events)} notable things:")
+            show(watched.events, watched.runs)
+            if args.save:
+                profile.save(watched, args.save)
             return 0
-        old = watch(args.ecosystem, args.old)
-        new = watch(args.ecosystem, args.new)
+        old = watch(args.ecosystem, args.old, args.runs)
+        new = watch(args.ecosystem, args.new, args.runs)
     except sandbox.SandboxError as error:
         print(f"The sandbox failed:\n{error}", file=sys.stderr)
         return 2
 
-    added = {event: phases for event, phases in new.items() if event not in old}
-    if not added:
-        print(f"\nNo new behavior in {args.new}.")
-        return 0
-    print(f"\nNew behavior in {args.new}:")
-    show(added)
-    return 1 if any(SEVERITY[event.kind] == "HIGH" for event in added) else 0
+    added = new.new_since(old)
+    if args.report:
+        with open(args.report, "w") as file:
+            json.dump({"ecosystem": args.ecosystem, "old": old.spec, "new": new.spec,
+                       "problems": {"old": old.problems, "new": new.problems},
+                       "new_behavior": profile.event_rows(added)}, file, indent=2)
+            file.write("\n")
+    if added:
+        print(f"\nNew behavior in {new.spec}:")
+        show(added, new.runs)
+    else:
+        print(f"\nNo new behavior in {new.spec}.")
+    for side in (old, new):
+        if side.problems:
+            print(f"Incomplete: {side.spec} did not run fully ({'; '.join(side.problems)}).")
+    return 1 if any(profile.SEVERITY[event.kind] == "HIGH" for event in added) else 0
 
 
 if __name__ == "__main__":

@@ -20,7 +20,25 @@ python3 -m bguard diff npm examples/npm-demo-1.0.0 examples/npm-demo-1.0.1
 python3 -m bguard diff pypi examples/bguard_demo-1.0.0-py3-none-any.whl examples/bguard_demo-1.0.1-py3-none-any.whl
 python3 -m bguard diff pypi requests==2.32.3 requests==2.32.4
 python3 -m bguard run npm esbuild@0.25.0
-python3 -m unittest tests.test_events
+```
+
+## Repeat runs and saved baselines
+
+Each version is watched twice by default. Files whose names change in every run get one shared name, so they don't raise false alarms. Something the new version did in only some of its runs is still reported, for example `(in 1 of 3 runs)`, because malware may act only some of the time.
+
+```
+python3 -m bguard run npm esbuild@0.28.1 --save esbuild.json      # keep a baseline
+python3 -m bguard diff npm esbuild.json esbuild@0.28.2 --runs 3 --report result.json
+```
+
+If the result says `Incomplete`, part of the package failed to run, so "no new behavior" covers only what did run. Some packages fail because their install needs the network, which is off.
+
+## Tests
+
+```
+python3 -m unittest tests.test_events     # instant
+python3 -m unittest tests.test_sandbox    # about a minute, needs Docker
+python3 -m tools.survey                   # 30 real updates, needs Docker and the network
 ```
 
 The first run builds the sandbox image, which takes a minute or so. `diff` exits with 1 when it finds something HIGH, 0 when it does not, and 2 when the sandbox itself failed.
@@ -32,7 +50,8 @@ The demo packages are harmless. They open decoy files, throw the contents away, 
 1. `sandbox/run.sh`: what happens inside the container.
 2. `bguard/sandbox.py`: how the container is locked down.
 3. `bguard/events.py`: how raw system calls become events.
-4. `bguard/__main__.py`: how two versions are compared.
+4. `bguard/profile.py`: how repeat runs are combined and versions compared.
+5. `bguard/__main__.py`: the command line.
 
 ## Do not run real malware with this yet
 

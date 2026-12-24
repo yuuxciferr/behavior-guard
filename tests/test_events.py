@@ -1,6 +1,8 @@
+import tempfile
 import unittest
 
-from bguard.events import Event, collect, dns_name, parse_line
+from bguard.events import Event, collect, dns_name, normalize, parse_line
+from bguard.profile import Profile, load, save
 
 
 def hexed(text):
@@ -54,6 +56,50 @@ class Collect(unittest.TestCase):
         ours = run("npm", "rebuild") + "\n" + run("node", "/bin/npm", "rebuild")
         found = collect({"install": [ours, run("curl", "evil.invalid")]})
         self.assertEqual(found, {Event("exec", "curl evil.invalid"): ["install"]})
+
+    def test_a_work_write_matters_after_install(self):
+        line = opened("/work/node_modules/other/index.js", "O_WRONLY|O_CREAT")
+        self.assertEqual(collect({"install": [line]}), {})
+        self.assertEqual(len(collect({"import": [line]})), 1)
+
+
+class Normalize(unittest.TestCase):
+    def test_only_random_names_are_folded(self):
+        self.assertEqual(normalize("/tmp/tmpab12_cd9/x"), "/tmp/tmp*/x")
+        self.assertEqual(normalize("/tmp/payload"), "/tmp/payload")
+
+
+class Profiles(unittest.TestCase):
+    key = Event("secret", "/home/dev/.npmrc")
+
+    def test_behavior_seen_only_sometimes_is_still_reported(self):
+        old, new = Profile("npm", "a@1", 3), Profile("npm", "a@2", 3)
+        for found in ({}, {self.key: ["import"]}, {}):
+            new.add_run(found)
+        self.assertEqual(new.new_since(old)[self.key].runs, 1)
+
+    def test_one_sighting_in_the_old_version_makes_it_normal(self):
+        old, new = Profile("npm", "a@1", 2), Profile("npm", "a@2", 1)
+        old.add_run({self.key: ["import"]})
+        old.add_run({})
+        new.add_run({self.key: ["import"]})
+        self.assertEqual(new.new_since(old), {})
+
+    def test_names_that_change_every_run_are_folded(self):
+        profile = Profile("npm", "a@1", 2)
+        for name in ("ab12cd34", "xy98zw76"):
+            profile.add_run({Event("write", f"/tmp/{name}"): ["import"],
+                             Event("write", "/tmp/payload1"): ["import"]})
+        profile.fold_random()
+        self.assertEqual({event.detail for event in profile.events},
+                         {"/tmp/payload1", "/tmp/<random name, 8 letters>"})
+
+    def test_save_and_load_keep_everything(self):
+        profile = Profile("npm", "a@1", 1, problems=["x"])
+        profile.add_run({self.key: ["import"]})
+        with tempfile.TemporaryDirectory() as tmp:
+            save(profile, f"{tmp}/a.json")
+            self.assertEqual(load(f"{tmp}/a.json"), profile)
 
 
 if __name__ == "__main__":

@@ -19,7 +19,17 @@ PERSISTENCE = re.compile(
     rf"^{HOME}/(\.bashrc|\.bash_profile|\.profile|\.zshrc|\.ssh/|\.config/(systemd|autostart)/)"
     r"|^/etc/(cron|systemd|profile)|\.pth$"
 )
-BORING_WRITES = re.compile(r"^/(work|dev|proc|tmp/npm-cache|trace)(/|$)")
+BORING_WRITES = re.compile(r"^/(dev|proc|trace|tmp/npm-cache)(/|$)|^/work/.*/__pycache__/[^/]+$")
+
+# Folding is risky: folding all of /tmp would let a dropped /tmp/payload hide
+# behind someone else's temporary file. So only fold names known to be random.
+# Profile.fold_random() learns the others by comparing repeat runs.
+RANDOM_NAMES = [
+    (re.compile(r"/tmp/tmp[a-z0-9_]{8}(?![a-z0-9_])"), "/tmp/tmp*"),  # Python's tempfile
+    (re.compile(r"/proc/\d+"), "/proc/PID"),
+]
+# Unpacking files here is what an install is for. Later on, it is not.
+INSTALL_WRITES = ("/work/", "/tmp/pip-install/")
 
 CALL = re.compile(r"^(\w+)\((.*)\)\s+= (-?\d+|\?)(.*)$")
 STRING = re.compile(r'"((?:\\x[0-9a-f]{2})*)"')
@@ -36,8 +46,9 @@ def strings(text):
 
 
 def normalize(text):
-    text = re.sub(r"/tmp/(?!npm-cache|npmrc)[^/\s'\"]+", "/tmp/*", text)
-    return re.sub(r"/proc/\d+", "/proc/PID", text)
+    for pattern, replacement in RANDOM_NAMES:
+        text = pattern.sub(replacement, text)
+    return text
 
 
 def absolute(args, path):
@@ -157,6 +168,9 @@ def collect(traces):
             for line in text.splitlines():
                 for event in parse_line(line):
                     if event.kind == "exec" and ours and event.detail.endswith(" " + ours):
+                        continue
+                    if (phase == "install" and event.kind == "write"
+                            and event.detail.startswith(INSTALL_WRITES)):
                         continue
                     seen.setdefault(event, set()).add(phase)
     return {event: sorted(phases) for event, phases in seen.items()}
