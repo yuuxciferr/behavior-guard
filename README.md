@@ -22,6 +22,25 @@ python3 -m bguard diff pypi requests==2.32.3 requests==2.32.4
 python3 -m bguard run npm esbuild@0.25.0
 ```
 
+## What happens to a package
+
+| Phase | What we do | What it catches |
+| --- | --- | --- |
+| install | Install it and run its install scripts | Classic install-time malware |
+| startup (PyPI) | Start Python and do nothing | `.pth` files |
+| import | Load it | Code that runs on `import` or `require()` |
+| use | Call up to 300 of its functions with made-up arguments | Code that waits to be used |
+| commands | Run its command-line tools, with `--help` and without | Code hidden in a tool |
+| later | Do "use" again, 60 days from now, skipping every wait | Timers and dates |
+
+```
+python3 -m bguard diff npm examples/npm-demo-1.0.0 examples/npm-demo-1.0.3
+```
+
+This demo steals a token only after a payment is made and an hour has passed. The alert is marked `[later]`.
+
+The last line of a result, such as `Tried 300 functions (there are more)`, tells you how much weight "no new behavior" carries. Code still escapes us if it needs a particular argument, sits behind function number 300, checks for a weekday or a country, or notices the sandbox. Skipping waits works for Node, Python and most other programs, but not for Go programs, which ask the kernel for the time directly.
+
 ## Repeat runs and saved baselines
 
 Each version is watched twice by default. Files whose names change in every run get one shared name, so they don't raise false alarms. Something the new version did in only some of its runs is still reported, for example `(in 1 of 3 runs)`, because malware may act only some of the time.
@@ -50,8 +69,8 @@ What it cannot see: secrets the package encrypts first, and what happens after a
 
 ```
 python3 -m unittest tests.test_events tests.test_traffic     # instant
-python3 -m unittest tests.test_sandbox    # one to two minutes, needs Docker
-python3 -m tools.survey                   # 30 real updates, needs Docker and the network
+python3 -m unittest tests.test_sandbox    # about 5 minutes, needs Docker
+python3 -m tools.survey                   # 30 real updates, about 10 minutes, needs Docker and the network
 ```
 
 The first run builds the sandbox image, which takes a minute or so. `diff` exits with 1 when it finds something HIGH, 0 when it does not, and 2 when the sandbox itself failed.
@@ -61,6 +80,7 @@ The demo packages are harmless. They open decoy files, throw the contents away, 
 ## Reading order
 
 1. `sandbox/run.sh`: what happens inside the container.
+   It uses `use.mjs` and `use.py` to call functions, and `skipwait.c` to skip waits.
 2. `bguard/sandbox.py`: how the container is locked down.
 3. `bguard/events.py`: how raw system calls become events.
 4. `internet/start.sh` and `internet/server.py`: the pretend internet.

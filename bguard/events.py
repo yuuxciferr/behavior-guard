@@ -19,17 +19,22 @@ PERSISTENCE = re.compile(
     rf"^{HOME}/(\.bashrc|\.bash_profile|\.profile|\.zshrc|\.ssh/|\.config/(systemd|autostart)/)"
     r"|^/etc/(cron|systemd|profile)|\.pth$"
 )
-BORING_WRITES = re.compile(r"^/(dev|proc|trace|tmp/npm-cache)(/|$)|^/work/.*/__pycache__/[^/]+$")
+BORING_WRITES = re.compile(r"^/(dev|proc|tmp/npm-cache)(/|$)|^/work/.*/__pycache__/[^/]+$")
 
 # Folding is risky: folding all of /tmp would let a dropped /tmp/payload hide
 # behind someone else's temporary file. So only fold names known to be random.
 # Profile.fold_random() learns the others by comparing repeat runs.
 RANDOM_NAMES = [
     (re.compile(r"/tmp/tmp[a-z0-9_]{8}(?![a-z0-9_])"), "/tmp/tmp*"),  # Python's tempfile
+    (re.compile(r"random\d\d(?![\w])"), "random*"),  # the steady names from use.py
     (re.compile(r"/proc/\d+"), "/proc/PID"),
 ]
 # Unpacking files here is what an install is for. Later on, it is not.
 INSTALL_WRITES = ("/work/", "/tmp/pip-install/")
+
+# The address use.mjs and use.py hand to functions that want one. Fetching it is
+# what we asked for. (A stolen secret sent there is still reported.)
+OUR_ADDRESS = "example.invalid"
 
 CALL = re.compile(r"^(\w+)\((.*)\)\s+= (-?\d+|\?)(.*)$")
 STRING = re.compile(r'"((?:\\x[0-9a-f]{2})*)"')
@@ -147,7 +152,8 @@ def parse_line(line):
 
     if call.startswith("send") and (":53]" in args or "htons(53)" in args):
         names = {dns_name(value) for value in values if len(value) > 12}
-        return [Event("network", f"lookup {name}") for name in sorted(filter(None, names))]
+        return [Event("network", f"lookup {name}") for name in sorted(filter(None, names))
+                if name != OUR_ADDRESS]
     if call.startswith("send"):
         target = re.search(r'sin_port=htons\((\d+)\), sin_addr=inet_addr\("([^"]+)"', args)
         if target and values:
@@ -158,27 +164,38 @@ def parse_line(line):
 
 
 def launch_arguments(text):
-    """The arguments we started a phase with, taken from its first line."""
+    """The command we started a run with, taken from its first line."""
     first = parse_line(text.split("\n", 1)[0])
-    return first[0].detail.partition(" ")[2] if first else None
+    return first[0].detail if first else None
+
+
+def is_ours(event, launch):
+    """Our command, or the same one after its `#!` line named the real program."""
+    arguments = launch.partition(" ")[2]
+    return event.detail == launch or event.detail.endswith(" " + (arguments or launch))
 
 
 def collect(traces):
-    """{phase: [trace text per process]} -> {Event: sorted phases it was seen in}.
+    """{phase: [[trace text per process] per run]} -> {Event: sorted phases it was seen in}.
 
     The first process of each run is the command we typed ourselves. Its own
     start (and the `npm` -> `node npm` hop) is not package behavior.
     """
     seen = {}
-    for phase, texts in traces.items():
-        for number, text in enumerate(texts):
-            ours = launch_arguments(text) if number == 0 else None
-            for line in text.splitlines():
-                for event in parse_line(line):
-                    if event.kind == "exec" and ours and event.detail.endswith(" " + ours):
+    for phase, runs in traces.items():
+        for texts in runs:
+            for number, text in enumerate(texts):
+                ours = launch_arguments(text) if number == 0 else None
+                for event in all_events(text):
+                    if ours is not None and event.kind == "exec" and is_ours(event, ours):
                         continue
                     if (phase == "install" and event.kind == "write"
                             and event.detail.startswith(INSTALL_WRITES)):
                         continue
                     seen.setdefault(event, set()).add(phase)
     return {event: sorted(phases) for event, phases in seen.items()}
+
+
+def all_events(text):
+    for line in text.splitlines():
+        yield from parse_line(line)

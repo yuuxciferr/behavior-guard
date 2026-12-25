@@ -51,6 +51,14 @@ class Collect(unittest.TestCase):
         self.assertEqual(collect([entry], self.starts, DECOYS),
                          {Event("network", "GET https://a.invalid/x"): ["import"]})
 
+    def test_our_own_address_is_ignored_unless_a_secret_goes_there(self):
+        entry = {"time": 21.0, "proto": "http", "host": "example.invalid", "port": 80,
+                 "method": "POST", "path": "/", "head": "", "body": ""}
+        self.assertEqual(collect([entry], self.starts, DECOYS), {})
+        entry["body"] = base64.b64encode(SECRET).decode()
+        self.assertEqual(collect([entry], self.starts, DECOYS),
+                         {Event("leak", f"{NAME} to example.invalid"): ["import"]})
+
     def test_secret_cut_up_in_a_dns_name(self):
         text = SECRET.hex()
         entry = {"time": 11.0, "proto": "dns", "host": f"{text[:60]}.{text[60:]}.t.evil.invalid"}

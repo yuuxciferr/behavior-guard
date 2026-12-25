@@ -24,6 +24,7 @@ class Profile:
     runs: int
     events: dict = field(default_factory=dict)    # {Event: Seen}
     problems: list = field(default_factory=list)  # what we could not watch
+    used: dict = field(default_factory=dict)      # how much of the package we tried
     traffic: list = field(default_factory=list, compare=False)  # the last run's, not saved
 
     def add_run(self, found):
@@ -42,7 +43,7 @@ class Profile:
             return
         groups = {}
         for event, seen in self.events.items():
-            if event.kind in ("write", "read") and seen.runs == 1:
+            if event.kind in ("write", "read", "exec") and seen.runs == 1:
                 parts = event.detail.split("/")
                 for spot, name in enumerate(parts):
                     around = (event.kind, *parts[:spot], len(name), *parts[spot + 1:])
@@ -70,18 +71,35 @@ class Profile:
         return {event: seen for event, seen in self.events.items() if event not in old.events}
 
 
+def without_version(found, spec):
+    """`tool --service=1.2.3` changes in every release without meaning anything."""
+    version = re.search(r"(?:@|==)(\d[\w.+-]*)$", spec)
+    if not version:
+        return found
+    pattern = re.compile(rf"(?<![\w.]){re.escape(version.group(1))}(?![\w.])")
+    result = {}
+    for event, phases in found.items():
+        if event.kind in ("exec", "write", "read"):
+            event = event._replace(detail=pattern.sub("<version>", event.detail))
+        result[event] = sorted({*phases, *result.get(event, [])})
+    return result
+
+
 def record(ecosystem, spec, runs):
     profile = Profile(ecosystem, spec, runs)
     problems = set()
     for _ in range(runs):
         watched = sandbox.observe(ecosystem, spec)
         profile.traffic = watched.traffic
-        profile.add_run(events.collect(watched.traces)
+        if watched.used["functions"] >= profile.used.get("functions", 0):
+            profile.used = watched.used
+        profile.add_run(without_version(events.collect(watched.traces), spec)
                         | traffic.collect(watched.traffic, watched.starts, watched.decoys))
         if "import" not in watched.traces:
             problems.add("found nothing to import")
         problems.update(f"the {phase} phase ended with code {code}"
-                        for phase, code in watched.exits.items() if code != 0)
+                        for phase, code in watched.exits.items()
+                        if code != 0 and phase in ("install", "startup", "import"))
     profile.fold_random()
     profile.problems = sorted(problems)
     return profile
@@ -96,7 +114,8 @@ def event_rows(found):
 
 def save(profile, path):
     data = {"ecosystem": profile.ecosystem, "spec": profile.spec, "runs": profile.runs,
-            "problems": profile.problems, "events": event_rows(profile.events)}
+            "problems": profile.problems, "used": profile.used,
+            "events": event_rows(profile.events)}
     with open(path, "w") as file:
         json.dump(data, file, indent=2)
         file.write("\n")
@@ -107,4 +126,5 @@ def load(path):
         data = json.load(file)
     found = {events.Event(row["kind"], row["detail"]): Seen(row["phases"], row["runs"])
              for row in data["events"]}
-    return Profile(data["ecosystem"], data["spec"], data["runs"], found, data["problems"])
+    return Profile(data["ecosystem"], data["spec"], data["runs"], found, data["problems"],
+                   data.get("used", {}))

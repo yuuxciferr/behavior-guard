@@ -86,7 +86,7 @@ def openssl(*args):
 
 def make_authority():
     openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-            "-nodes", "-days", "30", "-subj", "/CN=Root CA",
+            "-nodes", "-days", "3650", "-subj", "/CN=Root CA",
             "-keyout", str(KEYS / "ca.key"), "-out", str(KEYS / "ca.crt"))
     openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(KEYS / "server.key"))
 
@@ -105,7 +105,7 @@ def certificate(host):
             subject = f"DNS:{host if re.fullmatch(r'[A-Za-z0-9._-]{1,253}', host) else 'unknown'}"
         path = KEYS / f"{len(contexts)}.crt"
         openssl("req", "-x509", "-CA", str(KEYS / "ca.crt"), "-CAkey", str(KEYS / "ca.key"),
-                "-key", str(KEYS / "server.key"), "-days", "30", "-subj", "/CN=server",
+                "-key", str(KEYS / "server.key"), "-days", "3650", "-subj", "/CN=server",
                 "-addext", f"subjectAltName={subject}",
                 "-addext", "basicConstraints=critical,CA:FALSE", "-out", str(path))
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

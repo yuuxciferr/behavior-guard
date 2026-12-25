@@ -6,7 +6,7 @@ import re
 import urllib.parse
 import zlib
 
-from .events import Event
+from .events import OUR_ADDRESS, Event
 
 BASE64 = re.compile(rb"[A-Za-z0-9+/_-]{16,}")
 BASE32 = re.compile(rb"[A-Za-z2-7]{16,}")
@@ -116,7 +116,7 @@ def collect(entries, starts, decoys):
     for entry in entries:
         phase = phase_at(entry["time"], starts)
         event = describe(entry)
-        if event:
+        if event and entry["host"] != OUR_ADDRESS:
             seen.setdefault(event, set()).add(phase)
         for name in stolen(contents(entry), decoys):
             host = entry["host"]

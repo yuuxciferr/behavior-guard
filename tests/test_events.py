@@ -2,7 +2,7 @@ import tempfile
 import unittest
 
 from bguard.events import Event, collect, dns_name, normalize, parse_line
-from bguard.profile import Profile, load, save
+from bguard.profile import Profile, load, save, without_version
 
 
 def hexed(text):
@@ -54,18 +54,19 @@ class Collect(unittest.TestCase):
             return f"execve({hexed(argv[0])}, [{', '.join(map(hexed, argv))}], 0x1 /* 1 vars */) = 0"
 
         ours = run("npm", "rebuild") + "\n" + run("node", "/bin/npm", "rebuild")
-        found = collect({"install": [ours, run("curl", "evil.invalid")]})
+        found = collect({"install": [[ours, run("curl", "evil.invalid")]]})
         self.assertEqual(found, {Event("exec", "curl evil.invalid"): ["install"]})
 
     def test_a_work_write_matters_after_install(self):
         line = opened("/work/node_modules/other/index.js", "O_WRONLY|O_CREAT")
-        self.assertEqual(collect({"install": [line]}), {})
-        self.assertEqual(len(collect({"import": [line]})), 1)
+        self.assertEqual(collect({"install": [[line]]}), {})
+        self.assertEqual(len(collect({"import": [[line]]})), 1)
 
 
 class Normalize(unittest.TestCase):
     def test_only_random_names_are_folded(self):
         self.assertEqual(normalize("/tmp/tmpab12_cd9/x"), "/tmp/tmp*/x")
+        self.assertEqual(normalize("/tmp/xrandom07/random01.py"), "/tmp/xrandom*/random*.py")
         self.assertEqual(normalize("/tmp/payload"), "/tmp/payload")
 
 
@@ -101,6 +102,12 @@ class Profiles(unittest.TestCase):
         profile.fold_random()
         self.assertEqual({event.detail for event in profile.events},
                          {"/home/dev/.cache/tmp-<6 random letters>/a.zip"})
+
+    def test_the_package_version_is_not_behavior(self):
+        found = {Event("exec", "tool --service=1.2.3 --old=11.2.3"): ["use"]}
+        self.assertEqual(without_version(found, "tool@1.2.3"),
+                         {Event("exec", "tool --service=<version> --old=11.2.3"): ["use"]})
+        self.assertEqual(without_version(found, "examples/tool"), found)
 
     def test_save_and_load_keep_everything(self):
         profile = Profile("npm", "a@1", 1, problems=["x"])

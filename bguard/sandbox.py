@@ -1,7 +1,10 @@
 """Run one package version in throwaway containers and collect what it did."""
+import io
+import json
 import os
 import shlex
 import subprocess
+import tarfile
 import tempfile
 import time
 import uuid
@@ -16,6 +19,11 @@ SANDBOX, INTERNET = "bguard-sandbox", "bguard-internet"
 
 LIMITS = ["--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=512", "--memory=2g"]
 
+# Root inside the container, but only able to start programs as "dev" and watch them.
+# It needs DAC_OVERRIDE to look up which file or socket a number in the trace means.
+RECORDER = ["--user=root", "--cap-add=SETUID", "--cap-add=SETGID", "--cap-add=SYS_PTRACE",
+            "--cap-add=DAC_OVERRIDE"]
+
 # Where programs look for extra certificates to trust.
 CERTIFICATE = "/etc/ssl/certs/extra-ca.crt"
 TRUST = [f"--env={name}={CERTIFICATE}" for name in
@@ -24,9 +32,10 @@ TRUST = [f"--env={name}={CERTIFICATE}" for name in
 
 @dataclass
 class Observation:
-    traces: dict    # {phase: [trace text per process]}
+    traces: dict    # {phase: [[trace text per process] per program we started]}
     exits: dict     # {phase: exit code}
     starts: dict    # {phase: start time}
+    used: dict      # how many functions and commands were tried
     traffic: list   # what the pretend internet heard
     decoys: Decoys  # the fake secrets this run had
 
@@ -35,11 +44,17 @@ class SandboxError(RuntimeError):
     pass
 
 
-def docker(*args):
-    result = subprocess.run(["docker", *args], capture_output=True, text=True)
+def docker_bytes(*args):
+    """Run docker and return (stdout, stderr) as bytes."""
+    result = subprocess.run(["docker", *args], capture_output=True)
     if result.returncode != 0:
-        raise SandboxError((result.stdout + result.stderr).strip()[-3000:])
-    return result.stdout + result.stderr
+        text = (result.stdout + result.stderr).decode(errors="replace")
+        raise SandboxError(text.strip()[-3000:])
+    return result.stdout, result.stderr
+
+
+def docker(*args):
+    return b"".join(docker_bytes(*args)).decode(errors="replace")
 
 
 def build_image():
@@ -101,8 +116,8 @@ def observe(ecosystem, spec):
 
     with tempfile.TemporaryDirectory(prefix="bguard-", ignore_cleanup_errors=True) as tmp:
         tmp = Path(tmp)
-        work, trace, home = tmp / "work", tmp / "trace", tmp / "home"
-        for folder in (work, trace, home):
+        work, home = tmp / "work", tmp / "home"
+        for folder in (work, home):
             folder.mkdir()
             folder.chmod(0o777)  # the container's user may not be ours
         decoys = Decoys()
@@ -116,26 +131,51 @@ def observe(ecosystem, spec):
         # Package code and decoys, but only the pretend internet.
         env = [f"--env={key}={value}" for key, value in decoys.env.items()]
         with PretendInternet(tmp) as internet:
-            docker(*base, *env, *TRUST, f"--network=container:{internet.name}",
-                   "-v", f"{internet.log / 'ca.crt'}:{CERTIFICATE}:ro",
-                   "-v", f"{trace}:/trace", "-v", f"{home}:/home/dev",
-                   SANDBOX, "/run.sh", "observe", ecosystem, spec)
+            recording, _ = docker_bytes(
+                *base, *RECORDER, *env, *TRUST, f"--network=container:{internet.name}",
+                "-v", f"{internet.log / 'ca.crt'}:{CERTIFICATE}:ro", "-v", f"{home}:/home/dev",
+                SANDBOX, "/run.sh", "observe", ecosystem, spec)
             heard = internet.finish()
-        return Observation(*read_traces(trace), heard, decoys)
+        return Observation(*read_recording(recording), heard, decoys)
 
 
-def read_traces(folder):
-    traces, exits, starts = {}, {}, {}
-    # Lowest process id first, so each phase starts with the command we ran.
-    for path in sorted(folder.iterdir(), key=lambda path: (len(path.name), path.name)):
-        # The package could write here, so never follow a link it planted.
-        if path.is_symlink() or not path.is_file():
-            continue
-        phase, _, rest = path.name.partition(".")
+def read_recording(data):
+    """Unpack the recorder's tar file in memory. Nothing is written to disk."""
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+        for member in archive:
+            if member.isfile():
+                text = archive.extractfile(member).read().decode(errors="replace")
+                files[member.name.removeprefix("./")] = text
+
+    runs, exits, starts, used = {}, {}, {}, {"functions": 0, "commands": 0, "more": False}
+    for name, text in files.items():
+        run, _, rest = name.partition(".")
+        phase, _, kind = run.partition("-")
         if rest.isdigit():
-            traces.setdefault(phase, []).append(path.read_text(errors="replace"))
-        elif phase.endswith("-exit"):
-            exits[phase.removesuffix("-exit")] = int(path.read_text().strip() or -1)
-        elif phase.endswith("-start"):
-            starts[phase.removesuffix("-start")] = float(path.read_text())
-    return traces, exits, starts
+            runs.setdefault(run, {})[int(rest)] = text
+        elif kind == "exit":
+            exits[phase] = int(text)
+        elif kind == "start":
+            starts[phase] = float(text)
+        elif run == "commands-count":
+            used["commands"] = int(text)
+        elif run == "use-progress":
+            used |= read_progress(text)
+
+    traces = {}
+    for run in sorted(runs, key=lambda run: int(run.partition("@")[2])):
+        # Lowest process id first, so each run starts with the command we typed.
+        traces.setdefault(run.partition("@")[0], []).append(
+            [text for _, text in sorted(runs[run].items())])
+    return traces, exits, starts, used
+
+
+def read_progress(text):
+    """The package could have written this, so expect anything."""
+    try:
+        last = json.loads(text)
+        # Without "more", it stopped in the middle of a call.
+        return {"functions": int(last["done"]), "more": bool(last.get("more", True))}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return {}

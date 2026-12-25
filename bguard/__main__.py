@@ -39,6 +39,14 @@ def show(found, runs):
         print(f"  {row['severity']:<6} [{', '.join(row['phases'])}] {text}{rare}")
 
 
+def exercised(watched):
+    """How much we tried. Silence means little if we hardly touched the package."""
+    used = watched.used
+    more = " (there are more)" if used.get("more") else ""
+    return (f"Tried {used.get('functions', 0)} functions{more} "
+            f"and {used.get('commands', 0)} commands of {watched.spec}.")
+
+
 def show_traffic(entries):
     for entry in entries:
         event = traffic.describe(entry)
@@ -78,6 +86,7 @@ def main():
             watched = watch(args.ecosystem, args.spec, args.runs)
             print(f"\n{watched.spec} did {len(watched.events)} notable things:")
             show(watched.events, watched.runs)
+            print(exercised(watched))
             if args.traffic:
                 show_traffic(watched.traffic)
             if args.save:
@@ -94,6 +103,7 @@ def main():
         with open(args.report, "w") as file:
             json.dump({"ecosystem": args.ecosystem, "old": old.spec, "new": new.spec,
                        "problems": {"old": old.problems, "new": new.problems},
+                       "used": {"old": old.used, "new": new.used},
                        "new_behavior": profile.event_rows(added)}, file, indent=2)
             file.write("\n")
     if added:
@@ -101,6 +111,9 @@ def main():
         show(added, new.runs)
     else:
         print(f"\nNo new behavior in {new.spec}.")
+    print(exercised(new))
+    if added and old.problems:
+        print("The old version did not run fully, so some of this may not really be new.")
     for side in (old, new):
         if side.problems:
             print(f"Incomplete: {side.spec} did not run fully ({'; '.join(side.problems)}).")
