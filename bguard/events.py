@@ -6,7 +6,7 @@ HOME = "/home/dev"
 
 
 class Event(NamedTuple):
-    kind: str    # secret, persist, network, exec, write, read, evade
+    kind: str    # leak, secret, persist, network, exec, write, read, evade
     detail: str  # normalized, so the same behavior looks the same in each run
 
 
@@ -136,6 +136,8 @@ def parse_line(line):
             host = address.group(1) if address else "?"
             if "\\x" in host:
                 host = unhex(host).decode()
+            if host.startswith(("198.18.", "198.19.")):
+                return []  # our pretend internet made this up, and logs it better
             return [Event("network", f"connect {host}:{port.group(1)}")]
         if "AF_UNIX" in args and values:
             path = values[0].decode(errors="replace")
@@ -146,6 +148,12 @@ def parse_line(line):
     if call.startswith("send") and (":53]" in args or "htons(53)" in args):
         names = {dns_name(value) for value in values if len(value) > 12}
         return [Event("network", f"lookup {name}") for name in sorted(filter(None, names))]
+    if call.startswith("send"):
+        target = re.search(r'sin_port=htons\((\d+)\), sin_addr=inet_addr\("([^"]+)"', args)
+        if target and values:
+            host = unhex(target.group(2)).decode() if "\\x" in target.group(2) else target.group(2)
+            if not host.startswith("127."):
+                return [Event("network", f"udp packet to {host}:{target.group(1)}")]
     return []
 
 

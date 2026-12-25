@@ -1,10 +1,12 @@
 """A profile is everything one package version did, over one or more runs."""
 import json
+import os
+import re
 from dataclasses import dataclass, field
 
-from . import events, sandbox
+from . import events, sandbox, traffic
 
-SEVERITY = {"secret": "HIGH", "persist": "HIGH", "network": "HIGH", "evade": "HIGH",
+SEVERITY = {"leak": "HIGH", "secret": "HIGH", "persist": "HIGH", "network": "HIGH", "evade": "HIGH",
             "exec": "MEDIUM", "write": "MEDIUM", "read": "LOW"}
 ORDER = ["HIGH", "MEDIUM", "LOW"]
 
@@ -22,6 +24,7 @@ class Profile:
     runs: int
     events: dict = field(default_factory=dict)    # {Event: Seen}
     problems: list = field(default_factory=list)  # what we could not watch
+    traffic: list = field(default_factory=list, compare=False)  # the last run's, not saved
 
     def add_run(self, found):
         for event, phases in found.items():
@@ -30,21 +33,31 @@ class Profile:
             seen.runs += 1
 
     def fold_random(self):
-        """Give files with a different random name in every run one shared name.
+        """Give paths with a different random part in every run one shared name.
 
-        /tmp/ab12cd34 in run 1 and /tmp/xy98zw76 in run 2 are the same habit.
+        /tmp/x-ab12/log in run 1 and /tmp/x-zw76/log in run 2 are the same habit.
         A name that repeats is never folded, so /tmp/payload stays visible.
         """
+        if self.runs < 2:
+            return
         groups = {}
         for event, seen in self.events.items():
-            if event.kind == "write" and seen.runs == 1:
-                folder, _, name = event.detail.rpartition("/")
-                groups.setdefault((folder, len(name)), []).append(event)
-        for (folder, length), found in groups.items():
-            if self.runs < 2 or len(found) < self.runs:
+            if event.kind in ("write", "read") and seen.runs == 1:
+                parts = event.detail.split("/")
+                for spot, name in enumerate(parts):
+                    around = (event.kind, *parts[:spot], len(name), *parts[spot + 1:])
+                    groups.setdefault((spot, around), []).append(event)
+        for (spot, _), found in groups.items():
+            found = [event for event in found if event in self.events]
+            if len(found) < self.runs:
                 continue
             phases = {phase for event in found for phase in self.events.pop(event).phases}
-            folded = events.Event("write", f"{folder}/<random name, {length} letters>")
+            names = [event.detail.split("/")[spot] for event in found]
+            # Keep the fixed start, up to its last separator: "install-ab12" -> "install-".
+            fixed = re.match(r"(.*[-_.])?", os.path.commonprefix(names)).group()
+            parts = found[0].detail.split("/")
+            parts[spot] = f"{fixed}<{len(names[0]) - len(fixed)} random letters>"
+            folded = events.Event(found[0].kind, "/".join(parts))
             self.events[folded] = Seen(sorted(phases), self.runs)
 
     def new_since(self, old):
@@ -61,12 +74,14 @@ def record(ecosystem, spec, runs):
     profile = Profile(ecosystem, spec, runs)
     problems = set()
     for _ in range(runs):
-        traces, exits = sandbox.observe(ecosystem, spec)
-        profile.add_run(events.collect(traces))
-        if "import" not in traces:
+        watched = sandbox.observe(ecosystem, spec)
+        profile.traffic = watched.traffic
+        profile.add_run(events.collect(watched.traces)
+                        | traffic.collect(watched.traffic, watched.starts, watched.decoys))
+        if "import" not in watched.traces:
             problems.add("found nothing to import")
         problems.update(f"the {phase} phase ended with code {code}"
-                        for phase, code in exits.items() if code != 0)
+                        for phase, code in watched.exits.items() if code != 0)
     profile.fold_random()
     profile.problems = sorted(problems)
     return profile

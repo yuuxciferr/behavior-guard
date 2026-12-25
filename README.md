@@ -31,13 +31,26 @@ python3 -m bguard run npm esbuild@0.28.1 --save esbuild.json      # keep a basel
 python3 -m bguard diff npm esbuild.json esbuild@0.28.2 --runs 3 --report result.json
 ```
 
-If the result says `Incomplete`, part of the package failed to run, so "no new behavior" covers only what did run. Some packages fail because their install needs the network, which is off.
+If the result says `Incomplete`, part of the package failed to run, so "no new behavior" covers only what did run. Some packages fail because their install needs a real download.
+
+## The pretend internet
+
+While package code runs, its only network is a second container that pretends to be every server in the world. All names exist, every IPv4 address and TCP port answers, and HTTPS works because the sandbox trusts our certificates. Nothing leaves your computer.
+
+```
+python3 -m bguard diff npm examples/npm-demo-1.0.0 examples/npm-demo-1.0.2
+python3 -m bguard run npm examples/npm-demo-1.0.2 --traffic    # also print what it sent
+```
+
+`SENDS OUT` means a decoy secret was found in the traffic. The decoys are new random values in every run, and we look through base64, base32, hex, URL encoding, gzip and zlib, up to three layers deep.
+
+What it cannot see: secrets the package encrypts first, and what happens after a real server's answer, because ours only ever says `{}`. An install that downloads a program therefore fails, and the result says `Incomplete`. IPv6 addresses don't answer, but the attempt is still reported.
 
 ## Tests
 
 ```
-python3 -m unittest tests.test_events     # instant
-python3 -m unittest tests.test_sandbox    # about a minute, needs Docker
+python3 -m unittest tests.test_events tests.test_traffic     # instant
+python3 -m unittest tests.test_sandbox    # one to two minutes, needs Docker
 python3 -m tools.survey                   # 30 real updates, needs Docker and the network
 ```
 
@@ -50,8 +63,10 @@ The demo packages are harmless. They open decoy files, throw the contents away, 
 1. `sandbox/run.sh`: what happens inside the container.
 2. `bguard/sandbox.py`: how the container is locked down.
 3. `bguard/events.py`: how raw system calls become events.
-4. `bguard/profile.py`: how repeat runs are combined and versions compared.
-5. `bguard/__main__.py`: the command line.
+4. `internet/start.sh` and `internet/server.py`: the pretend internet.
+5. `bguard/traffic.py`: how stolen decoys are recognized.
+6. `bguard/profile.py`: how repeat runs are combined and versions compared.
+7. `bguard/__main__.py`: the command line.
 
 ## Do not run real malware with this yet
 

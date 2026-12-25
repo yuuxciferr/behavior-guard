@@ -1,11 +1,13 @@
 """Command line: bguard run ... shows one version, bguard diff ... compares two."""
 import argparse
+import base64
 import json
 import sys
 
-from . import profile, sandbox
+from . import profile, sandbox, traffic
 
 SENTENCE = {
+    "leak": "SENDS OUT {}",
     "secret": "touches a secret: {}",
     "persist": "writes a file that runs again later: {}",
     "network": "uses the network: {}",
@@ -37,6 +39,15 @@ def show(found, runs):
         print(f"  {row['severity']:<6} [{', '.join(row['phases'])}] {text}{rare}")
 
 
+def show_traffic(entries):
+    for entry in entries:
+        event = traffic.describe(entry)
+        if event:
+            print(f"\n--- {ascii(event.detail)[1:-1]}")
+            body = base64.b64decode(entry.get("body", ""))
+            print(ascii(body[:1000].decode("latin-1"))[1:-1] or "(nothing sent)")
+
+
 def positive(text):
     number = int(text)
     if number < 1:
@@ -55,6 +66,7 @@ def main():
                              help="times to watch each version (default: 2)")
     one.add_argument("spec", help="name@1.0.0 (npm), name==1.0.0 (pypi), or a local package")
     one.add_argument("--save", metavar="FILE.json", help="keep the profile, to use with diff later")
+    one.add_argument("--traffic", action="store_true", help="also print what the package sent")
     two.add_argument("old", help="a package, or a profile saved with run --save")
     two.add_argument("new", help="a package, or a profile saved with run --save")
     two.add_argument("--report", metavar="FILE.json", help="also write the result as JSON")
@@ -66,6 +78,8 @@ def main():
             watched = watch(args.ecosystem, args.spec, args.runs)
             print(f"\n{watched.spec} did {len(watched.events)} notable things:")
             show(watched.events, watched.runs)
+            if args.traffic:
+                show_traffic(watched.traffic)
             if args.save:
                 profile.save(watched, args.save)
             return 0

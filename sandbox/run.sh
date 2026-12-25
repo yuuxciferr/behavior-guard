@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs inside the sandbox. Usage: run.sh fetch|observe npm|pypi SPEC
 # "fetch" has a network but never runs package code.
-# "observe" runs package code but has no network.
+# "observe" runs package code, and only the pretend internet answers it.
 set -u
 action=$1 ecosystem=$2 spec=$3
 cd /work
@@ -18,6 +18,7 @@ SYSCALLS+=,rename,renameat,renameat2,link,linkat,symlink,symlinkat,io_uring_setu
 
 trace() {  # trace PHASE COMMAND...  -> one file per process: /trace/PHASE.<pid>
   local phase=$1; shift
+  date +%s.%N > "/trace/$phase-start.log"
   timeout --kill-after=5 "${PHASE_TIMEOUT:-60}" \
     strace -ff -qq -xx -yy -s 1024 -e trace=$SYSCALLS -e signal=none \
     -o "/trace/$phase" "$@" >"/trace/$phase-output.log" 2>&1

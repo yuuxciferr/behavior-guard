@@ -92,7 +92,15 @@ class Profiles(unittest.TestCase):
                              Event("write", "/tmp/payload1"): ["import"]})
         profile.fold_random()
         self.assertEqual({event.detail for event in profile.events},
-                         {"/tmp/payload1", "/tmp/<random name, 8 letters>"})
+                         {"/tmp/payload1", "/tmp/<8 random letters>"})
+
+    def test_random_folder_in_the_middle_is_folded(self):
+        profile = Profile("npm", "a@1", 2)
+        for name in ("LqtUMU", "QozrdS"):
+            profile.add_run({Event("write", f"/home/dev/.cache/tmp-{name}/a.zip"): ["install"]})
+        profile.fold_random()
+        self.assertEqual({event.detail for event in profile.events},
+                         {"/home/dev/.cache/tmp-<6 random letters>/a.zip"})
 
     def test_save_and_load_keep_everything(self):
         profile = Profile("npm", "a@1", 1, problems=["x"])
